@@ -1,207 +1,228 @@
-# Annual Eligibility Processing — Social Health Protection Scheme (SQL Server)
+2026 Scheme Eligibility Processing (T-SQL)
 
-> **Portfolio project.** This repository demonstrates how I design large-scale eligibility processing in T-SQL. All table names, figures and sample records are **synthetic or rounded for illustration**. No real member data, production object names or operational counts are included.
+Portfolio project. This repository shows the SQL I use to build the yearly eligible-member list for a free social health protection scheme. Database, table and file names have been made generic, bank names are replaced with codes, and no record counts or personal data are included.
 
-## Overview
+Walkthrough Video
 
-Free social health protection schemes (insurance/takaful coverage funded for lower-income citizens) need an accurate eligible-member list every year. That list drives policy issuance, member communications and claims validation, so errors flow directly into downstream front-end and back-end systems.
-
-This project shows the end-to-end SQL logic for one annual eligibility cycle:
-
-1. **Integrate** applicant data delivered in several batches during the year
-2. **Determine eligibility** using age, household and status rules
-3. **Clean** the data: deduplicate, validate and exclude ineligible records
-4. **Publish** a single authoritative eligible-member table for the new coverage year
-
-## Processing Funnel (illustrative)
-
-| Stage | Rows (approx.) | What happens |
-|---|---|---|
-| Raw input (4 batches) | 14.0M | Batches A–D loaded; the same person can appear in several batches |
-| After deduplication | 10.0M | One row per national ID, keeping the most recent, most complete record |
-| After eligibility rules | 9.9M | Age and household-category rules applied |
-| After exclusions | 9.9M | Sanctions screening, citizenship check, claims negative list |
-| **Final eligible list** | **~9.9M** | Split into **returning** vs **new** members against prior-year lists |
-
-Every stage writes a row count to a control table, so the funnel reconciles from input to output.
-
-## Eligibility Rules
-
-**Single / no spouse**
-- Standard applicants: age 22–66
-- Applicants with disability: age 19–66
-- Senior citizens with no next of kin
-
-**Household**
-- Applicant only
-- Applicant + citizen spouse
-- Applicant + non-citizen spouse (applicant covered only)
-- Spouse-only records
-
-**Special cases**
-- Single parent with no dependent children
-- Senior citizens
-
-## Data Quality Controls
-
-| Control | Approach |
-|---|---|
-| Deduplication | `ROW_NUMBER()` partitioned by national ID, ordered by batch recency and field completeness |
-| Age validation | Age derived two ways (from the national ID and from the date of birth); records where they differ by more than 1 year are flagged for review, not silently dropped |
-| Sanctions screening | Anti-join against a sanctions reference list |
-| Citizenship check | Anti-join against a non-citizen reference list |
-| Claims negative list | Anti-join against members barred because of prior claims history |
-| Missing addresses | Filled with standard sentinel values so the legacy core system (IBM AS400) accepts the record, and flagged `AddressStatus = 'DEFAULTED'` so they can be tracked and corrected later (see technique 5) |
-| Name corrections | Applied from a reference source and logged in an audit table |
-
-## Key Techniques
-
-### 1. Deduplication with ROW_NUMBER
-
-```sql
-WITH Ranked AS (
-    SELECT *,
-           ROW_NUMBER() OVER (
-               PARTITION BY NationalID
-               ORDER BY BatchSeq DESC,          -- latest batch wins
-                        CompletenessScore DESC  -- then most complete record
-           ) AS rn
-    FROM #AllBatches
-)
-SELECT *
-INTO   #Deduped
-FROM   Ranked
-WHERE  rn = 1;
-```
-
-### 2. Dual age calculation with a cross-check
-
-```sql
-SELECT  d.*,
-        @CoverageYear - (CASE WHEN CAST(LEFT(NationalID, 2) AS INT) > @CoverageYear % 100
-                              THEN 1900 ELSE 2000 END
-                         + CAST(LEFT(NationalID, 2) AS INT))   AS Age_FromID,
-        @CoverageYear - YEAR(DateOfBirth)                      AS Age_FromDOB
-INTO    #WithAge
-FROM    #Deduped AS d;
-
--- Flag inconsistent records for review
-UPDATE #WithAge
-SET    AgeCheckFlag = 'MISMATCH'
-WHERE  ABS(Age_FromID - Age_FromDOB) > 1;
-```
-
-### 3. Exclusions with anti-joins
-
-```sql
-SELECT  w.*
-INTO    #Eligible
-FROM    #WithAge AS w
-WHERE   NOT EXISTS (SELECT 1 FROM ref.SanctionsList   s WHERE s.NationalID = w.NationalID)
-  AND   NOT EXISTS (SELECT 1 FROM ref.NonCitizenList  n WHERE n.NationalID = w.NationalID)
-  AND   NOT EXISTS (SELECT 1 FROM ref.ClaimsNegative  c WHERE c.NationalID = w.NationalID);
-```
-
-### 4. Address splitting without UDFs
-
-Long free-text addresses are split into three lines of at most 30 characters using `CROSS APPLY`, keeping the logic set-based and fast on ~10M rows.
-
-```sql
-SELECT  e.NationalID,
-        a1.Line1, a2.Line2, a3.Line3
-FROM    #Eligible AS e
-CROSS APPLY (SELECT LEFT(e.FullAddress, 30)                      AS Line1) AS a1
-CROSS APPLY (SELECT SUBSTRING(e.FullAddress, 31, 30)             AS Line2) AS a2
-CROSS APPLY (SELECT SUBSTRING(e.FullAddress, 61, 30)             AS Line3) AS a3;
-```
-
-### 5. Default values for a legacy system's mandatory fields
-
-The downstream core takaful system runs on IBM AS400 and rejects any create or update where mandatory address fields (at minimum `AddressLine1`) are blank. Dropping these members was not an option, because they are still eligible for coverage. Records with an empty address therefore get fixed, recognisable sentinel values and a flag. That way, policies can still be issued, and the defaulted records remain easy to find for later correction.
-
-```sql
-UPDATE #Eligible
-SET    AddressLine1  = 'AddressLine1',   -- sentinel: required by core system
-       City          = 'City',
-       State         = 'State',
-       Postcode      = '10000',
-       AddressStatus = 'DEFAULTED'
-WHERE  NULLIF(LTRIM(RTRIM(AddressLine1)), '') IS NULL;
-```
-
-Using obvious sentinel text rather than a plausible-looking address keeps defaulted records from being mistaken for real ones in reports or mailings.
-
-### 6. New vs returning members
-
-```sql
-SELECT  e.*,
-        CASE WHEN p.NationalID IS NULL THEN 'NEW' ELSE 'RETURNING' END AS MemberType
-FROM    #Eligible AS e
-LEFT JOIN hist.EligiblePriorYear AS p
-       ON p.NationalID = e.NationalID;
-```
-
-## Output Table
-
-`dbo.EligibleMembers_<CoverageYear>`
-
-| Column | Type | Notes |
-|---|---|---|
-| NationalID | VARCHAR(12) | Primary key |
-| FullName | NVARCHAR(150) | |
-| DateOfBirth | DATE | |
-| Gender | CHAR(1) | 1 = Male, 2 = Female |
-| AddressLine1–3 | NVARCHAR(30) | Split from free-text address |
-| Postcode, City, State | NVARCHAR | |
-| MobileNumber, Email | NVARCHAR | Contact fields |
-| BankCode | CHAR(2) | Mapped from bank name |
-| BankAccountNo | VARCHAR | **Masked** in any non-production copy |
-| MaritalStatus | CHAR(1) | |
-| DisabilityFlag | CHAR(1) | Y / N |
-| Age_FromID, Age_FromDOB | INT | Both kept for audit |
-| AgeCheckFlag | VARCHAR(10) | `MISMATCH` where applicable |
-| AddressStatus | VARCHAR(12) | `COMPLETE` / `DEFAULTED` (sentinel values applied) |
-| MemberType | VARCHAR(10) | `NEW` / `RETURNING` |
-| SourceBatch | VARCHAR(10) | Lineage back to the input batch |
-
-## Performance Notes
-
-- Runs in roughly 30–45 minutes on ~14M input rows (SQL Server 2016+)
-- Session-scoped `#temp` tables for each stage, so intermediate results can be inspected
-- Clustered index on `NationalID` before the joins and anti-joins
-- Fully set-based: no cursors and no scalar UDFs
-
-## Repository Structure
-
-```
-├── README.md
-├── eligibility_processing.sql      -- main script (sanitised)
-└── sample_data/
-    └── synthetic_members.csv       -- fake records for running the script
-```
-
-## What This Project Demonstrates
-
-- Designing multi-stage ETL logic in pure T-SQL at the 10M+ row scale
-- Building in data quality, reconciliation and audit trails rather than bolting them on
-- Translating business and regulatory eligibility rules into maintainable SQL
-- Shaping output to fit legacy core-system constraints (IBM AS400 mandatory fields) without losing eligible members
-- Handling sensitive personal data responsibly (masking, synthetic samples, no real identifiers)
-
-## Author
-
-**Aiman MN** — [LinkedIn](https://linkedin.com/in/aimanmn) · [GitHub](https://github.com/MohdAimanMN)
-
-## License
-
-MIT
-
-## Disclaimer
-
-This is an independent portfolio project, not official documentation of any government programme, insurer or system. All data, object names and figures are synthetic or illustrative.
-
-
+A 90-second animated overview of the full process, from data received to a member's first claim:
 
 https://github.com/user-attachments/assets/415916d6-cb04-4bcd-9a73-0069af6ef409
 
+Overview
 
+The Scheme is a free social protection programme that gives eligible Malaysian citizens insurance/takaful coverage. Every year, applicant data for the coming coverage year is received in four phases (P1 to P4). This script turns those phases into one clean eligible-member list for 2026, ready to be uploaded to the core takaful system (IBM AS400).
+
+The script is written as a step-by-step working file. Each step creates a temp table, followed by check queries (row counts, TOP (10) samples, distinct values) so every stage can be verified before moving on.
+
+Processing Flow
+Step	What happens	Output
+1. Split by category	Each phase is split into categories (single, senior citizen with no kin, household applicant, household spouse, single parent), with and without disability	#P1_SingleNoSpouse, #P2_HH_Case_4_..., etc.
+2. Standardise columns	Every category is mapped to the same 19-column layout: name, gender, address, bank code, age and source label	same temp tables
+3. Apply age bands	Each category keeps only records inside its age band, then all categories in a phase are combined with UNION	#P1_AllEligibilityCriteriaCombined … #P4_...
+4. Combine phases	P1 to P4 are combined into one table	#AllEligibilityCriteriaCombined
+5. Deduplicate	One row per NRIC	..._DuplicateRemoved
+6. Exclusions	Non-citizen spouses, sanctioned persons, non-citizens and the claims negative list are removed	..._ClmNegListRmvd
+7. New vs returning	Compared against every prior year's eligible list	#TEMPNewtoScheme
+8. Publish	Final list created, then split into two upload files for the core system	Eligible_2026, CoreUpload_New, CoreUpload_Returning
+9. Data fixes	Default values for blank address fields, name corrections	Eligible_2026
+
+Scale: each phase holds roughly 3–4 million records, and the final list is around 10 million members. A full run takes about 30–45 minutes.
+
+Eligibility Rules
+
+Age is calculated as age next birthday (ANB) for the 2026 coverage year.
+
+Category	Age band (ANB)
+Single, no spouse	22–66
+Senior citizen, no kin	22–66
+Any of the above with disability	19–66
+Household applicant or spouse (Malaysian citizen)	19–66
+Single parent, no children	19–66
+
+Spouses who are permanent residents or non-citizens are excluded. The Malaysian applicant in that household is still covered.
+
+Key Techniques
+1. Age from two sources
+
+Age is derived from the NRIC and, separately, from the date-of-birth field. The two-digit year picks the century, and anyone born on 1 January gets +1.
+
+sql
+CASE WHEN substring(Applicant_IDNumber, 3, 2) = '01' AND substring (Applicant_IDNumber, 5, 2) = '01'
+     THEN CASE WHEN CAST(LEFT(Applicant_IDNumber, 2) AS INT) < 20
+               THEN 2026 - CONCAT('20', LEFT(Applicant_IDNumber, 2))*1 + 1
+               ELSE 2026 - CONCAT('19', LEFT(Applicant_IDNumber, 2))*1 + 1 END
+     ELSE CASE WHEN CAST(LEFT(Applicant_IDNumber, 2) AS INT) < 20
+               THEN 2026 - CONCAT('20', LEFT(Applicant_IDNumber, 2))*1
+               ELSE 2026 - CONCAT('19', LEFT(Applicant_IDNumber, 2))*1 END
+END AS ANB_FromNRIC
+
+The age bands use ANB_FromDateofBirth. ANB_FromNRIC is used as a cross-check, and records where the two differ are reviewed:
+
+sql
+SELECT * FROM #AllEligibilityCriteriaCombined_ WHERE ANB_FromDateofBirth != ANB_FromNRIC
+2. Age bands applied per category, then combined
+sql
+SELECT x.* INTO #P1_AllEligibilityCriteriaCombined
+FROM (
+    SELECT * FROM #P1_SingleNoSpouse          WHERE ANB_FromDateofBirth >= 22 AND ANB_FromDateofBirth <= 66
+    UNION
+    SELECT * FROM #P1_SingleNoSpouse_Disabled WHERE ANB_FromDateofBirth >= 19 AND ANB_FromDateofBirth <= 66
+                                                AND Indicator_DisabilityStatus_ = 'Y'
+    UNION
+    SELECT * FROM #P1_Household_Applicant_with_Spouse WHERE ANB_FromDateofBirth >= 19 AND ANB_FromDateofBirth <= 66
+    -- ... one line per category
+) x
+3. Address splitting without a function
+
+Some phases deliver the address as one long text field, but the core system needs three lines of at most 30 characters. A chain of CROSS APPLY steps finds the last space before character 30, so words are never cut in half:
+
+sql
+CROSS APPLY (SELECT s = LTRIM(RTRIM(t.Address))) AS a
+CROSS APPLY (
+    SELECT break_at =
+        CASE WHEN LEN(a.s) <= 30 THEN LEN(a.s)
+             ELSE CASE WHEN CHARINDEX(' ', REVERSE(LEFT(a.s, 30))) = 0 THEN 30
+                       ELSE 30 - CHARINDEX(' ', REVERSE(LEFT(a.s, 30))) + 1 END
+        END
+) AS b1
+CROSS APPLY (
+    SELECT head = NULLIF(LTRIM(RTRIM(LEFT(a.s, b1.break_at))), ''),          -- AddressLine1
+           tail = NULLIF(LTRIM(SUBSTRING(a.s, b1.break_at + 1, 8000)), '')   -- carried to line 2
+) AS c1
+-- repeated for lines 2 and 3
+
+Because it is set-based, it runs across millions of rows without a user-defined function.
+
+4. Bank code mapping
+
+Bank names arrive as free text. They are mapped to the two-digit codes the core system expects:
+
+sql
+CASE
+    WHEN Applicant_BankName = 'BANK 01' THEN '01'
+    WHEN Applicant_BankName = 'BANK 02' THEN '02'
+    -- ...
+    ELSE ' '
+END AS BankName
+5. Deduplication
+
+The same person can appear in more than one phase, so one row is kept per NRIC:
+
+sql
+;WITH Ranked AS (
+    SELECT NRIC, FullName, DateofBirth, Gender, AddressLine1, AddressLine2, AddressLine3,
+           Postcode, City, State, MobileNumber, EmailAddress, BankName, BankAccountNumber, MaritalStatus,
+           ROW_NUMBER() OVER (PARTITION BY NRIC ORDER BY (SELECT NULL)) AS rn
+    FROM #AllEligibilityCriteriaCombined_
+)
+SELECT * INTO #AllEligibilityCriteriaCombined_DuplicateRemoved
+FROM Ranked
+WHERE rn = 1;
+6. Exclusion chain
+
+Each exclusion writes a new temp table, so the effect of every list can be counted on its own:
+
+sql
+SELECT * INTO #..._DuplicateRemoved_SanctionedRemoved
+FROM #..._DuplicateRemoved
+WHERE NRIC NOT IN (SELECT NRIC FROM [WorkingDB].[dbo].[SanctionedPersons])
+
+SELECT * INTO #..._SanctionedRemoved_NonCitizen
+FROM #..._DuplicateRemoved_SanctionedRemoved
+WHERE NRIC NOT IN (SELECT NRIC FROM [WorkingDB].[dbo].[NonCitizen])
+
+SELECT * INTO #..._NonCitizen_ClmNegListRmvd
+FROM #..._SanctionedRemoved_NonCitizen
+WHERE NRIC NOT IN (SELECT NRIC FROM [WorkingDB].[dbo].[ClaimsNegativeList])
+7. New vs returning members
+
+Every previous year's eligible list is combined, then the 2026 list is split into two upload files:
+
+sql
+SELECT x.* INTO #TEMP_AllYears
+FROM (
+    SELECT '2019' AS EligibilityYear, * FROM [EligibilityDB].[dbo].[Eligible_2019]
+    UNION
+    -- ... one line per year
+    SELECT '2025' AS EligibilityYear, * FROM [EligibilityDB].[dbo].[Eligible_2025]
+) x
+
+SELECT * INTO [WorkingDB].[dbo].[CoreUpload_New]
+FROM [EligibilityDB].[dbo].[Eligible_2026] WHERE NRIC NOT IN (SELECT NRIC FROM #TEMP_AllYears)
+
+SELECT * INTO [WorkingDB].[dbo].[CoreUpload_Returning]
+FROM [EligibilityDB].[dbo].[Eligible_2026] WHERE NRIC IN (SELECT NRIC FROM #TEMP_AllYears)
+
+New members are then checked by date of birth and marital status, to confirm they are mainly people who have just entered the age band.
+
+8. Default values for the core system
+
+The core system (IBM AS400) rejects a record if mandatory address fields are blank. These members are still eligible, so the blanks are filled with obvious placeholder values instead of being dropped:
+
+sql
+UPDATE [EligibilityDB].[dbo].[Eligible_2026] SET AddressLine1 = 'AddressLine1' WHERE AddressLine1 = ''
+UPDATE [EligibilityDB].[dbo].[Eligible_2026] SET Postcode     = '10000'        WHERE Postcode     = ''
+UPDATE [EligibilityDB].[dbo].[Eligible_2026] SET City         = 'City'         WHERE City         = ''
+UPDATE [EligibilityDB].[dbo].[Eligible_2026] SET State        = 'State'        WHERE State        = ''
+
+Placeholder text that is clearly not a real address keeps these records easy to find and correct later.
+
+9. Name corrections
+
+A small number of misspelled names are corrected from reference data:
+
+sql
+UPDATE e
+  SET e.FullName = c.CorrectedName
+FROM [EligibilityDB].[dbo].[Eligible_2026] e
+JOIN #NameCorrections c ON c.NRIC = e.NRIC
+Output Table
+
+[EligibilityDB].[dbo].[Eligible_2026], also split into CoreUpload_New and CoreUpload_Returning for upload.
+
+Column	Description
+NRIC	Malaysian ID number (one row per member)
+FullName	Member name
+DateofBirth	Date of birth
+Gender	1 = Male, 2 = Female
+AddressLine1–3	Address, max 30 characters per line
+Postcode, City, State	Address details
+MobileNumber	Contact number
+EmailAddress	Email
+BankName	Two-digit bank code
+BankAccountNumber	Account number for benefit payments
+MaritalStatus	1 = Married, 3 = Single
+Source and Reference Tables
+Type	Tables
+Input	SRC_P1_TYPE_1 to SRC_P4_TYPE_7 (one table per phase and category)
+Reference	SanctionedPersons, NonCitizen, ClaimsNegativeList
+History	Eligible_2019 to Eligible_2025
+Output	Eligible_2026, CoreUpload_New, CoreUpload_Returning
+Possible Improvements
+
+If I rebuilt this today, I would:
+
+Make deduplication deterministic. Order by phase and record completeness instead of ORDER BY (SELECT NULL), so the same person always keeps the same record.
+Use NOT EXISTS instead of NOT IN. NOT IN returns no rows at all if the reference list contains a NULL.
+Replace the hardcoded year. Use a @CoverageYear variable instead of 2026 and '25', so the script can be reused each year without edits.
+Turn the repeated blocks into a stored procedure. The four phases repeat the same logic; one parameterised procedure with a run log would be shorter and easier to maintain.
+Repository Structure
+├── README.md
+└── 2026_SchemeEligibility.sql
+    ├── P1 to P4 processing (split by category, standardise, apply age bands)
+    ├── Combine phases and exclude non-citizen spouses
+    ├── Deduplicate
+    ├── Exclusions (sanctions, non-citizens, claims negative list)
+    ├── New vs returning members
+    ├── Create Eligible_2026 and core-system upload files
+    └── Data fixes (address defaults, name corrections)
+
+Requires SQL Server 2016 or later.
+
+Author
+
+Aiman MN · LinkedIn · GitHub
+
+Disclaimer
+
+This is a portfolio piece, not official documentation of any government programme, insurer or system. Database, table and file names are generic, bank names are replaced with codes, and no member data or record counts are included. The code is shared for viewing only.
