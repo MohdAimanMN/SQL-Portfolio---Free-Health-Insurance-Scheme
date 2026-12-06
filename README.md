@@ -224,15 +224,6 @@ JOIN #NameCorrections c ON c.NRIC = e.NRIC
 | History | `Eligible_2019` to `Eligible_2025` |
 | Output | `Eligible_2026`, `CoreUpload_New`, `CoreUpload_Returning` |
 
-## Possible Improvements
-
-If I rebuilt this today, I would:
-
-- **Make deduplication deterministic.** Order by phase and record completeness instead of `ORDER BY (SELECT NULL)`, so the same person always keeps the same record.
-- **Use `NOT EXISTS` instead of `NOT IN`.** `NOT IN` returns no rows at all if the reference list contains a `NULL`.
-- **Replace the hardcoded year.** Use a `@CoverageYear` variable instead of `2026` and `'25'`, so the script can be reused each year without edits.
-- **Turn the repeated blocks into a stored procedure.** The four phases repeat the same logic; one parameterised procedure with a run log would be shorter and easier to maintain.
-
 ## Repository Structure
 
 ```
